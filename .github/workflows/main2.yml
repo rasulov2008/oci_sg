@@ -1,0 +1,55 @@
+name: OCI Singapore Free VM Sniper
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: oci-singapore-sniper
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OCI SDK
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run OCI Sniper (5h shift)
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+          OCI_REGION: ap-singapore-1
+          ARM_OCPUS: "2"
+          ARM_MEMORY_GB: "12"
+          STOP_AFTER_MICRO: "false"
+          MAX_RUN_SECONDS: "18000"
+          RETRY_INTERVAL: "60"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python oci_sniper.py | tee run.log
+
+      - name: Start next 5h shift
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if grep -q "Время текущего запуска истекло" run.log; then
+            gh workflow run "OCI Singapore Free VM Sniper"
+          fi
