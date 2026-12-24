@@ -5,9 +5,12 @@ import oci
 A1, MICRO = "VM.Standard.A1.Flex", "VM.Standard.E2.1.Micro"
 NAMES = {A1: "free-a1", MICRO: "free-micro"}
 
-INTERVAL = 75                # пауза между циклами, сек
-GAP = 20                     # пауза между A1 и Micro
-MAX_BACKOFF = 900            # потолок после 429
+START_INTERVAL = 120         # начальная пауза между запросами на создание, сек
+MIN_INTERVAL = 90            # быстрее не разгоняемся
+MAX_INTERVAL = 600           # медленнее не замедляемся
+STEP_DOWN = 3                # на столько ускоряемся после ответа без 429
+CHECK_EVERY = 900            # как часто проверять список своих машин
+ORDER = (A1, A1, A1, MICRO)  # A1 в приоритете, Micro каждый 4-й запрос
 RUNTIME = 330 * 60           # время одного запуска (лимит job 6 часов)
 STATUS_EVERY = 3600          # статус в Telegram
 
@@ -39,7 +42,9 @@ config = {
     "region": env.get("OCI_REGION", "ap-singapore-1"),
 }
 oci.config.validate_config(config)
-opts = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 60))
+opts = dict(retry_strategy=oci.retry.NoneRetryStrategy(),
+            circuit_breaker_strategy=oci.circuit_breaker.NoCircuitBreakerStrategy(),
+            timeout=(10, 60))
 compute = oci.core.ComputeClient(config, **opts)
 network = oci.core.VirtualNetworkClient(config, **opts)
 identity = oci.identity.IdentityClient(config, **opts)
@@ -96,70 +101,83 @@ def launch(shape, ad, subnet, image):
     return compute.launch_instance(m.LaunchInstanceDetails(**details)).data
 
 
+def retry_after(e):
+    try:
+        return int(e.headers.get("retry-after", 0))
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
 def main():
     subnet = find_subnet()
     ads = [a.name for a in identity.list_availability_domains(TENANCY).data]
     images = {s: find_image(s) for s in (A1, MICRO)}
-    disabled, attempts, limited, last = set(), 0, 0, "-"
+    disabled, have, checked, turn = set(), {}, 0, 0
+    total = limited = 0          # за последний час
+    interval, last, pause = START_INTERVAL, "-", 0
     start = last_status = time.time()
-    delay = INTERVAL
 
-    while time.time() - start < RUNTIME:
+    while time.time() - start + pause < RUNTIME:
+        time.sleep(pause)
         try:
-            have = existing()
-            if A1 in have:
-                tg("✅ A1 уже есть в аккаунте. Охота закончена.")
-                return stop_workflow()
-            todo = [s for s in (A1, MICRO) if s not in have and s not in disabled]
+            if time.time() - checked >= CHECK_EVERY:
+                have, checked = existing(), time.time()
+                if A1 in have:
+                    tg("✅ A1 уже есть в аккаунте. Охота закончена.")
+                    return stop_workflow()
+                time.sleep(5)
+
+            todo = [s for s in ORDER if s not in have and s not in disabled]
             if not todo:
                 tg("🏁 Пробовать больше нечего (лимит или ошибка). Останавливаюсь.")
                 return stop_workflow()
 
-            throttled = False
-            for n, shape in enumerate(todo):
-                if n:
-                    time.sleep(GAP)
-                ad = ads[attempts % len(ads)]
-                attempts += 1
-                try:
-                    inst = launch(shape, ad, subnet, images[shape])
-                    tg(f"🎉 Поймал {shape}! Жду IP...")
-                    tg(f"🖥 {NAMES[shape]}\nssh ubuntu@{public_ip(inst.id)}")
-                    print("SUCCESS", shape)
-                    break  # на следующем цикле перепроверим, что есть
-                except oci.exceptions.ServiceError as e:
-                    msg = str(e.message)
-                    last = f"{shape.split('.')[-1]}: {e.status} {e.code}"
-                    print(attempts, last)
-                    if e.status == 429:
-                        throttled = True
-                        break
-                    if "capacity" in msg.lower() or e.status in (502, 503, 504) or e.status == 500:
-                        continue
-                    if e.status == 401:
-                        raise
-                    disabled.add(shape)  # лимит, квота, неверный параметр
+            shape = todo[turn % len(todo)]       # ОДИН запрос за цикл
+            ad = ads[turn % len(ads)]
+            turn += 1
+            total += 1
+            try:
+                inst = launch(shape, ad, subnet, images[shape])
+                tg(f"🎉 Поймал {shape}! Жду IP...")
+                tg(f"🖥 {NAMES[shape]}\nssh ubuntu@{public_ip(inst.id)}")
+                print("SUCCESS", shape)
+                checked = 0                      # сразу перепроверить список
+                interval = max(interval, START_INTERVAL)
+            except oci.exceptions.ServiceError as e:
+                msg = str(e.message)
+                last = f"{shape.split('.')[-1]}: {e.status} {e.code}"
+                print(turn, last, f"(пауза {interval:.0f}с)")
+                if e.status == 429:
+                    limited += 1
+                    interval = min(interval * 1.5, MAX_INTERVAL)
+                    pause = max(interval, retry_after(e)) + random.uniform(0, 20)
+                    continue
+                if e.status == 401:
+                    raise
+                if e.status in (500, 502, 503, 504) or "capacity" in msg.lower():
+                    interval = max(interval - STEP_DOWN, MIN_INTERVAL)
+                else:
+                    disabled.add(shape)
                     tg(f"⚠️ {shape} отключён: {e.code}: {msg}")
-
-            if throttled:
-                limited += 1
-                delay = min(delay * 2, MAX_BACKOFF)
-            else:
-                delay = INTERVAL
         except oci.exceptions.ServiceError as e:
             if e.status in (401, 403, 404):
                 raise
             print("API", e.status, e.code)
-            delay = min(delay * 2, MAX_BACKOFF)
+            if e.status == 429:
+                limited += 1
+                interval = min(interval * 1.5, MAX_INTERVAL)
         except (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout) as e:
             print("network:", type(e).__name__)
+            checked = 0                          # запрос мог дойти: проверить
 
+        pause = interval + random.uniform(0, 20)
         if time.time() - last_status >= STATUS_EVERY:
-            tg(f"⏳ Ищу. Попыток: {attempts}, 429: {limited}, последнее: {last}")
+            tg(f"⏳ За час: запросов {total}, из них 429: {limited}. "
+               f"Пауза {interval:.0f}с. Последнее: {last}")
+            total = limited = 0
             last_status = time.time()
-        time.sleep(delay + random.uniform(0, 15))
 
-    tg(f"🔁 Смена окончена. Попыток: {attempts}, 429: {limited}, последнее: {last}")
+    tg("🔁 Смена окончена, жду следующего запуска.")
 
 
 if __name__ == "__main__":
