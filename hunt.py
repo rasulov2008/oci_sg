@@ -10,7 +10,7 @@ MIN_INTERVAL = 90            # быстрее не разгоняемся
 MAX_INTERVAL = 600           # медленнее не замедляемся
 STEP_DOWN = 3                # на столько ускоряемся после ответа без 429
 CHECK_EVERY = 900            # как часто проверять список своих машин
-ORDER = (A1, A1, A1, MICRO)  # A1 в приоритете, Micro каждый 4-й запрос
+ORDER = (MICRO, MICRO, MICRO, MICRO)  # A1 в приоритете, Micro каждый 4-й запрос
 RUNTIME = 330 * 60           # время одного запуска (лимит job 6 часов)
 STATUS_EVERY = 3600          # статус в Telegram
 
